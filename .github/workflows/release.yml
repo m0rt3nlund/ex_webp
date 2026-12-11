@@ -3,6 +3,12 @@ name: Build precompiled NIFs
 on:
   workflow_dispatch:
 
+# libwebp (C, built by the `cc` crate of libwebp-sys) for any x86-64 CPU. The NIF of v0.1.12 got AVX2 in all of its C
+# code (even `VP8EncAnalyze`), which crashed the BEAM with SIGILL (exit 132) on a server without AVX2 at the first
+# encode. libwebp picks its SSE2 code at runtime by itself, and the Rust code is already built for any x86-64 CPU.
+env:
+  CFLAGS_x86_64_unknown_linux_gnu: "-march=x86-64 -mtune=generic"
+
 jobs:
   build_release:
     name: NIF ${{ matrix.nif }} - ${{ matrix.job.target }} (${{ matrix.job.os }})
@@ -62,6 +68,10 @@ jobs:
       - name: Build the project
         id: build-crate
         uses: philss/rustler-precompiled-action@v1.1.4
+        env:
+          # libwebp-sys passes `TARGET_CPU` to the C compiler as `-march`, after (so over) the CFLAGS above. Empty for
+          # the other targets, the build script skips an empty `-march=`
+          TARGET_CPU: ${{ matrix.job.target == 'x86_64-unknown-linux-gnu' && 'x86-64' || '' }}
         with:
           project-name: ex_webp
           project-version: ${{ env.PROJECT_VERSION }}
@@ -69,6 +79,26 @@ jobs:
           nif-version: ${{ matrix.nif }}
           use-cross: ${{ matrix.job.use-cross }}
           project-dir: "native/ex_webp"
+
+      # Fails the release when the generic C code of libwebp uses AVX/AVX2 (VEX encoded) instructions again, those
+      # are only allowed in the code libwebp picks at runtime
+      - name: Check that the NIF runs on any x86-64 CPU
+        if: matrix.job.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          dir=$(mktemp -d)
+          tar -xzf "${{ steps.build-crate.outputs.file-path }}" -C "$dir"
+          so=$(find "$dir" -name '*.so' | head -n1)
+          for fn in VP8EncAnalyze VP8EncLoop WebPConvertARGBToUV_C; do
+            count=$(objdump -d --no-show-raw-insn "$so" \
+              | awk -v fn="<$fn>:" '$2 == fn {p = 1; next} p && /^$/ {exit} p' \
+              | grep -cE $'\tv[a-z0-9]+ +[^ ]*%[xy]mm' || true)
+            echo "$fn: $count AVX instructions"
+            if [ "$count" -ne 0 ]; then
+              echo "::error::$fn uses AVX, the NIF would crash (SIGILL) on CPUs without it"
+              exit 1
+            fi
+          done
 
       - name: Artifact upload
         uses: actions/upload-artifact@v4
