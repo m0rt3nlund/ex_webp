@@ -15,18 +15,9 @@ defmodule ExWebp.Exif do
   | `:user_comment`, `:image_unique_id`          | string                                     |
   | `:gps_latitude`, `:gps_longitude`            | number, signed degrees                     |
   | `:gps_altitude`                              | number, metres (negative is below sea)     |
-  | `:detections`                                | list of maps, see below                    |
 
-  ## Detections
-
-  `:detections` is a list of maps (atom or string keys, JSON encodable values) that is stored as
-  JSON in the `UserComment`, together with a plain `:user_comment` when there is one:
-
-      {"v":1,"comment":"Job 123","detections":[{"class":"cod","confidence":0.93,"x":12,...}]}
-
-  Floats are rounded to 4 decimals. `decode/1` gives the list back as `:detections` with atom
-  keys for the keys it knows (`class`, `confidence`, `x`, `y`, `width`, `height`, `angle`, `area`,
-  `id`) and string keys for the rest. The whole EXIF has to fit in 64 KB, a few hundred detections.
+  `:user_comment` is stored and read back as it is, so an application can keep data of its own
+  there, e.g. as JSON. The whole EXIF has to fit in 64 KB.
   """
 
   @ifd0 [
@@ -50,7 +41,6 @@ defmodule ExWebp.Exif do
   @gps_keys [:gps_latitude, :gps_longitude, :gps_altitude]
 
   @max_size 65_000
-  @known_detection_keys ~w(class confidence x y width height angle area id)
 
   @exif_pointer 0x8769
   @gps_pointer 0x8825
@@ -61,7 +51,6 @@ defmodule ExWebp.Exif do
   @spec encode(fields()) :: {:ok, binary()} | {:error, String.t()}
   def encode(fields) when is_map(fields) do
     with {:ok, fields} <- normalize(fields),
-         {:ok, fields} <- merge_detections(fields),
          {:ok, ifd0} <- entries(fields, @ifd0),
          {:ok, exif} <- entries(fields, @exif),
          {:ok, gps} <- gps_entries(fields) do
@@ -95,8 +84,7 @@ defmodule ExWebp.Exif do
       {:ok,
        (decode_known(ifd0, @ifd0, tiff, endian) ++
           decode_known(exif, @exif, tiff, endian) ++ decode_gps(gps, tiff, endian))
-       |> Map.new()
-       |> split_detections()}
+       |> Map.new()}
     else
       _ -> {:error, "Invalid EXIF data"}
     end
@@ -111,81 +99,8 @@ defmodule ExWebp.Exif do
 
   defp check_size(tiff), do: {:ok, tiff}
 
-  # The detections go in the UserComment as JSON, next to a comment given as text
-  defp merge_detections(%{detections: detections} = fields) do
-    with {:ok, detections} <- detection_list(detections, 0, []),
-         {:ok, document} <- detections_document(detections, Map.get(fields, :user_comment)),
-         {:ok, json} <- encode_json(document) do
-      {:ok, fields |> Map.delete(:detections) |> Map.put(:user_comment, json)}
-    end
-  end
-
-  defp merge_detections(fields), do: {:ok, fields}
-
-  defp detection_list([], _index, acc), do: {:ok, Enum.reverse(acc)}
-
-  defp detection_list([detection | rest], index, acc)
-       when is_map(detection) and not is_struct(detection) do
-    case json_value(detection) do
-      {:ok, value} -> detection_list(rest, index + 1, [value | acc])
-      :error -> {:error, "Invalid detection at index #{index}, values must be JSON encodable"}
-    end
-  end
-
-  defp detection_list([_ | _], index, _acc),
-    do: {:error, "Invalid detection at index #{index}, must be a map"}
-
-  defp detection_list(_, _index, _acc),
-    do: {:error, "Invalid value for EXIF key `detections`, must be a list of maps"}
-
-  defp detections_document(detections, nil), do: {:ok, %{"v" => 1, "detections" => detections}}
-
-  defp detections_document(detections, comment) when is_binary(comment),
-    do: {:ok, %{"v" => 1, "detections" => detections, "comment" => comment}}
-
-  defp detections_document(_, _), do: {:error, "Invalid value for EXIF key `user_comment`"}
-
-  defp encode_json(document) do
-    {:ok, JSON.encode!(document)}
-  rescue
-    # Strings that are not valid UTF-8
-    _ -> {:error, "Invalid value for EXIF key `detections`, strings must be valid UTF-8"}
-  end
-
-  # Only what JSON can represent, so the detections read back the same as they were given
-  defp json_value(value) when is_float(value), do: {:ok, Float.round(value, 4)}
-
-  defp json_value(value)
-       when is_binary(value) or is_number(value) or is_boolean(value) or is_nil(value),
-       do: {:ok, value}
-
-  defp json_value(value) when is_atom(value), do: {:ok, Atom.to_string(value)}
-
-  defp json_value(map) when is_map(map) and not is_struct(map) do
-    Enum.reduce_while(map, {:ok, %{}}, fn {key, value}, {:ok, acc} ->
-      with true <- is_atom(key) or is_binary(key),
-           {:ok, value} <- json_value(value) do
-        {:cont, {:ok, Map.put(acc, to_string(key), value)}}
-      else
-        _ -> {:halt, :error}
-      end
-    end)
-  end
-
-  defp json_value(list) when is_list(list), do: json_list(list, [])
-  defp json_value(_), do: :error
-
-  defp json_list([], acc), do: {:ok, Enum.reverse(acc)}
-
-  defp json_list([value | rest], acc) do
-    with {:ok, value} <- json_value(value), do: json_list(rest, [value | acc])
-  end
-
-  # An improper list
-  defp json_list(_, _), do: :error
-
   defp normalize(fields) do
-    known = Enum.map(@ifd0 ++ @exif, &elem(&1, 0)) ++ @gps_keys ++ [:detections]
+    known = Enum.map(@ifd0 ++ @exif, &elem(&1, 0)) ++ @gps_keys
 
     Enum.reduce_while(fields, {:ok, %{}}, fn
       {key, _value}, _acc when not is_atom(key) and not is_binary(key) ->
@@ -353,33 +268,6 @@ defmodule ExWebp.Exif do
   defp pad_even(size), do: size + rem(size, 2)
 
   # --- Decoding ---
-
-  defp split_detections(%{user_comment: comment} = fields) do
-    with {:ok, %{"detections" => detections} = document} when is_list(detections) <-
-           JSON.decode(comment) do
-      fields = Map.delete(fields, :user_comment)
-
-      fields =
-        case document["comment"] do
-          comment when is_binary(comment) -> Map.put(fields, :user_comment, comment)
-          _ -> fields
-        end
-
-      Map.put(fields, :detections, Enum.map(detections, &atomize/1))
-    else
-      _ -> fields
-    end
-  end
-
-  defp split_detections(fields), do: fields
-
-  defp atomize(%{} = detection) do
-    Map.new(detection, fn {key, value} ->
-      {if(key in @known_detection_keys, do: String.to_atom(key), else: key), value}
-    end)
-  end
-
-  defp atomize(value), do: value
 
   defp uint(bin, :little), do: :binary.decode_unsigned(bin, :little)
   defp uint(bin, :big), do: :binary.decode_unsigned(bin, :big)

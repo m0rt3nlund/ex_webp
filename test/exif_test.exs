@@ -6,9 +6,9 @@ defmodule ExWebp.ExifTest do
   @max_avg_microseconds 5_000
 
   @fields %{
-    make: "Maskon",
-    model: "mvision",
-    software: "mvision_app",
+    make: "Acme",
+    model: "camera",
+    software: "my_app",
     image_description: "Job 123",
     orientation: 1,
     date_time_original: ~U[2026-10-30 13:45:10Z],
@@ -36,8 +36,8 @@ defmodule ExWebp.ExifTest do
       assert {:ok, with_exif} = ExWebp.put_exif(webp, @fields)
       assert {:ok, exif} = ExWebp.get_exif(with_exif)
 
-      assert exif.make == "Maskon"
-      assert exif.software == "mvision_app"
+      assert exif.make == "Acme"
+      assert exif.software == "my_app"
       assert exif.orientation == 1
       assert exif.date_time_original == "2026:10:30 13:45:10"
       assert exif.user_comment == "reference=store"
@@ -47,8 +47,8 @@ defmodule ExWebp.ExifTest do
     end
 
     test "lossless image with string keys", %{lossless: webp} do
-      assert {:ok, with_exif} = ExWebp.put_exif(webp, %{"Make" => "Maskon"})
-      assert {:ok, %{make: "Maskon"}} = ExWebp.get_exif(with_exif)
+      assert {:ok, with_exif} = ExWebp.put_exif(webp, %{"Make" => "Acme"})
+      assert {:ok, %{make: "Acme"}} = ExWebp.get_exif(with_exif)
     end
 
     test "image still decodes with the same pixels", %{lossless: webp} do
@@ -81,113 +81,38 @@ defmodule ExWebp.ExifTest do
     end
 
     test "encode/2 with the :exif option", %{bmp: bmp} do
-      assert {:ok, webp} = ExWebp.encode(bmp, quality: 50, exif: %{make: "Maskon"})
-      assert {:ok, %{make: "Maskon"}} = ExWebp.get_exif(webp)
+      assert {:ok, webp} = ExWebp.encode(bmp, quality: 50, exif: %{make: "Acme"})
+      assert {:ok, %{make: "Acme"}} = ExWebp.get_exif(webp)
     end
 
     test "accepts a ready made binary", %{lossy: webp} do
-      {:ok, tiff} = ExWebp.Exif.encode(%{make: "Maskon"})
+      {:ok, tiff} = ExWebp.Exif.encode(%{make: "Acme"})
       assert {:ok, with_exif} = ExWebp.put_exif(webp, tiff)
       assert {:ok, ^tiff} = ExWebp.get_exif_binary(with_exif)
     end
   end
 
-  describe "detections" do
-    defp detections(count) do
-      for i <- 1..count do
-        base = %{
-          class: "cod",
-          confidence: 0.93456789 - i / 10_000,
-          x: i * 1.0,
-          y: 40.55555,
-          width: 200,
-          height: 90
-        }
-
-        # Detections with a segment also carry the area of their shape
-        if rem(i, 2) == 0, do: Map.put(base, :area, 12_345.678), else: base
-      end
-    end
-
-    test "round trip with area and comment", %{lossy: webp} do
-      input = detections(4)
-
-      assert {:ok, with_exif} =
-               ExWebp.put_exif(webp, %{detections: input, user_comment: "Job 123", make: "M"})
-
-      assert {:ok, %{detections: output, user_comment: "Job 123", make: "M"}} =
-               ExWebp.get_exif(with_exif)
-
-      assert length(output) == 4
-      assert [%{class: "cod", x: 1.0, width: 200}, %{area: 12_345.678} | _] = output
-      assert_in_delta hd(output).confidence, 0.9345, 0.0001
-      refute Map.has_key?(hd(output), :area)
-    end
-
-    test "without a comment and with string and unknown keys", %{lossy: webp} do
-      detections = [%{"class" => "cod", "tracking_id" => 7}]
-      assert {:ok, with_exif} = ExWebp.put_exif(webp, %{"detections" => detections})
-      assert {:ok, exif} = ExWebp.get_exif(with_exif)
-      assert exif.detections == [%{"tracking_id" => 7, class: "cod"}]
-      refute Map.has_key?(exif, :user_comment)
-    end
-
-    test "empty list", %{lossy: webp} do
-      assert {:ok, with_exif} = ExWebp.put_exif(webp, %{detections: []})
-      assert {:ok, %{detections: []}} = ExWebp.get_exif(with_exif)
-    end
-
-    test "a plain comment is not mistaken for detections", %{lossy: webp} do
-      {:ok, with_exif} = ExWebp.put_exif(webp, %{user_comment: ~s({"detections": 1})})
-      assert {:ok, %{user_comment: ~s({"detections": 1})}} = ExWebp.get_exif(with_exif)
+  describe "user comment" do
+    test "JSON is stored and read back as it is", %{lossy: webp} do
+      json = ~s({"v":1,"items":[{"name":"a","score":0.93}]})
+      assert {:ok, with_exif} = ExWebp.put_exif(webp, %{user_comment: json, make: "M"})
+      assert {:ok, %{user_comment: ^json, make: "M"}} = ExWebp.get_exif(with_exif)
     end
 
     test "invalid and too large", %{lossy: webp} do
-      assert {:error, "Invalid value for EXIF key `detections`, must be a list of maps"} =
-               ExWebp.put_exif(webp, %{detections: :nope})
-
-      assert {:error, "Invalid detection at index 0, values must be JSON encodable"} =
-               ExWebp.put_exif(webp, %{detections: [%{at: self()}]})
-
-      assert {:error, "Invalid detection at index 1, must be a map"} =
-               ExWebp.put_exif(webp, %{detections: [%{class: "cod"}, "cod"]})
-
-      assert {:error, "Invalid detection at index 0, values must be JSON encodable"} =
-               ExWebp.put_exif(webp, %{detections: [%{{:a, 1} => 1}]})
-
-      assert {:error, "Invalid detection at index 0, values must be JSON encodable"} =
-               ExWebp.put_exif(webp, %{detections: [%{at: ~D[2026-01-01]}]})
-
-      assert {:error, "Invalid value for EXIF key `detections`, must be a list of maps"} =
-               ExWebp.put_exif(webp, %{detections: [%{class: "cod"} | :improper]})
-
-      assert {:error, "Invalid value for EXIF key `detections`, strings must be valid UTF-8"} =
-               ExWebp.put_exif(webp, %{detections: [%{class: <<255>>}]})
-
       assert {:error, "Invalid value for EXIF key `user_comment`"} =
-               ExWebp.put_exif(webp, %{detections: [], user_comment: 123})
+               ExWebp.put_exif(webp, %{user_comment: 123})
 
       assert {:error, "EXIF data is too large" <> _} =
-               ExWebp.put_exif(webp, %{detections: detections(2_000)})
+               ExWebp.put_exif(webp, %{user_comment: String.duplicate("a", 70_000)})
     end
 
-    test "100 detections fit and are fast to add", %{lossless: webp} do
-      input = detections(100)
-      {:ok, tiff} = ExWebp.Exif.encode(%{detections: input})
+    test "a large comment is fast to add", %{lossless: webp} do
+      comment = String.duplicate("a", 30_000)
+      avg = avg_microseconds(fn -> {:ok, _} = ExWebp.put_exif(webp, %{user_comment: comment}) end)
+      {:ok, with_exif} = ExWebp.put_exif(webp, %{user_comment: comment})
 
-      avg = avg_microseconds(fn -> {:ok, _} = ExWebp.put_exif(webp, %{detections: input}) end)
-      {:ok, with_exif} = ExWebp.put_exif(webp, %{detections: input})
-      {_, decoded} = :timer.tc(fn -> ExWebp.get_exif(with_exif) end)
-
-      IO.puts("""
-
-      100 detections: #{byte_size(tiff)} B of EXIF
-        put_exif  #{Float.round(avg, 1)} µs (average of #{@iterations} runs)
-        get_exif  #{elem(:timer.tc(fn -> ExWebp.get_exif(with_exif) end), 0)} µs (single run)
-      """)
-
-      assert {:ok, %{detections: list}} = decoded
-      assert length(list) == 100
+      assert {:ok, %{user_comment: ^comment}} = ExWebp.get_exif(with_exif)
       assert avg < @max_avg_microseconds
     end
   end

@@ -59,7 +59,7 @@ defmodule ExWebp do
   `exif` is a map of fields, see `ExWebp.Exif`, or an already encoded EXIF (TIFF) binary.
   The image data itself is not touched, only the RIFF container is rewritten.
 
-      {:ok, webp} = ExWebp.put_exif(webp, %{date_time_original: DateTime.utc_now(), make: "Maskon"})
+      {:ok, webp} = ExWebp.put_exif(webp, %{date_time_original: DateTime.utc_now(), make: "Acme"})
   """
   @spec put_exif(webp :: binary(), exif :: ExWebp.Exif.fields() | binary()) ::
           {:ok, binary()} | {:error, String.t()}
