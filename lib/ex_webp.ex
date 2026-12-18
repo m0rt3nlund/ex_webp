@@ -10,7 +10,7 @@ defmodule ExWebp do
     otp_app: :ex_webp,
     crate: "ex_webp",
     force_build: System.get_env("EXWEBP_COMPILE") in ["1", "true"],
-    base_url: "https://github.com/m0rt3nlund/ex_webp/releases/download/v#{version}",
+    base_url: "https://github.com/m0rt3nlund/ex_webp/releases/download/nif-v#{version}",
     nif_versions: ["2.15", "2.16"],
     version: version
 

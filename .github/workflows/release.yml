@@ -1,9 +1,11 @@
 name: Build precompiled NIFs
 
+# Started by a `nif-v<version>` tag on the commit that bumps @version in mix.exs, not by the `v<version>`
+# tag the apps use: that one goes on the commit with the checksum file, and must not rebuild the NIFs.
 on:
   push:
     tags:
-      - "v*"
+      - "nif-v*"
   workflow_dispatch:
 
 # libwebp (C, built by the `cc` crate of libwebp-sys) for any x86-64 CPU. The NIF of v0.1.12 got AVX2 in all of its C
@@ -65,6 +67,16 @@ jobs:
           # Get the project version from mix.exs
           echo "PROJECT_VERSION=$(sed -n 's/^  @version "\(.*\)"/\1/p' mix.exs | head -n1)" >> $GITHUB_ENV
 
+      # The files are named after @version, and the app downloads them from the release named nif-v<version>
+      - name: Check that the tag matches the version in mix.exs
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          if [ "${{ github.ref_name }}" != "nif-v$PROJECT_VERSION" ]; then
+            echo "::error::Tag ${{ github.ref_name }} does not match @version $PROJECT_VERSION in mix.exs (expected nif-v$PROJECT_VERSION)"
+            exit 1
+          fi
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -115,6 +127,8 @@ jobs:
       - name: Publish archives and packages
         uses: softprops/action-gh-release@v2
         with:
+          # Never replace a published NIF, its checksum is already committed
+          overwrite_files: false
           files: |
             ${{ steps.build-crate.outputs.file-path }}
         if: startsWith(github.ref, 'refs/tags/')

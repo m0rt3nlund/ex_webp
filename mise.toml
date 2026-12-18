@@ -4,8 +4,25 @@
 elixir = "1.20.5-otp-29"
 erlang = "29"
 
-# Run after the release workflow has published the NIFs of the version in mix.exs: the tag must be
-# on the commit that bumps @version, the workflow names the files after it (not after the tag).
+# Releasing, see README.md: `mise run release:build <version>`, wait for the workflow on GitHub,
+# then `mise run release:finish`. The steps are in scripts/release.exs.
+
+[tasks."release:build"]
+description = "Bump @version, commit and push the tag nif-v<version> to GitHub, which builds the NIFs"
+usage = 'arg "<version>" help="The new version, for example 0.1.16"'
+run = "elixir scripts/release.exs build"
+
+[tasks."release:finish"]
+description = "After the NIF workflow is green: write the checksum file, commit it and tag it v<version> for the apps"
+env = { EXWEBP_COMPILE = "1" } # builds locally, the checksums don't exist yet
+run = [
+  "elixir scripts/release.exs check",
+  # Without --ignore-unavailable: fails when a NIF is missing, the workflow isn't done or a job failed
+  "mix rustler_precompiled.download ExWebp --all --print",
+  "elixir scripts/release.exs tag",
+]
+
+# Only writes the checksum file of the version in mix.exs, without committing or tagging
 [tasks.checksum]
 description = "Download the released NIFs and write checksum-Elixir.ExWebp.exs"
 env = { EXWEBP_COMPILE = "1" } # builds locally, the checksums don't exist yet
