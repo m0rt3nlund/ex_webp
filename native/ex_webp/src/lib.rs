@@ -1,14 +1,17 @@
 use rustler::types::tuple::make_tuple;
-use rustler::{Binary, Decoder, Encoder, Env, NifMap, NifResult, OwnedBinary, Term};
+use rustler::{Binary, Encoder, Env, NifMap, NifResult, OwnedBinary, Term};
 mod shared;
-use crate::shared::{PixelLayout, WebPImage, WebPMemory};
+use crate::shared::WebPMemory;
 use image::DynamicImage::{self, ImageRgba8};
 use image::{imageops, EncodableLayout};
 use libwebp_sys::{WebPImageHint, WebPDecodeRGB, WebPDecodeRGBA, WebPGetFeatures, VP8StatusCode, WebPBitstreamFeatures};
 use rustler::ErlOption;
-use webp::{Decoder as WebPDecoder, Encoder as WebPEncoder, WebPConfig};
+use webp::{Encoder as WebPEncoder, WebPConfig};
 
 const DEFAULT_QUALITY: f32 = 60.0;
+
+// The largest width and height a WebP image can have
+const MAX_DIMENSION: u32 = 16383;
 
 mod atoms {
     rustler::atoms! {
@@ -38,7 +41,6 @@ pub struct EncodeConfig {
 fn _encode<'a>(env: Env<'a>, body: Binary<'a>, config: EncodeConfig) -> NifResult<Term<'a>> {
     let image: DynamicImage =
         image::load_from_memory(body.as_slice()).map_err(|e| err_str(e.to_string()))?;
-    let mut encoder: WebPEncoder;
 
     // Check if we need to resize the image, either by percent or dimensions
     let image: DynamicImage = if !config.crop.is_none() {
@@ -48,12 +50,14 @@ fn _encode<'a>(env: Env<'a>, body: Binary<'a>, config: EncodeConfig) -> NifResul
         let height: u32 = config.crop.as_ref().map(|x| x.height).unwrap();
         crop(&image, x, y, width, height)
     } else if config.resize_percent > 0.0 {
-        resize_percent(&image, config.resize_percent)
+        resize_percent(&image, config.resize_percent)?
     } else if config.width > 0 && config.height > 0 {
-        resize_dimensions(&image, config.width, config.height)
+        resize_dimensions(&image, config.width, config.height)?
     } else {
         image
     };
+
+    check_dimensions(image.width(), image.height())?;
 
     let encoder: WebPEncoder =
         WebPEncoder::from_image(&image).map_err(|e| err_str(e.to_string()))?;
@@ -84,19 +88,32 @@ fn crop(image: &DynamicImage, x: u32, y: u32, width: u32, height: u32) -> Dynami
     return cropped_image;
 }
 
-fn resize_percent(image: &DynamicImage, percent: f32) -> DynamicImage {
+fn resize_percent(image: &DynamicImage, percent: f32) -> NifResult<DynamicImage> {
     let width = ((image.width() as f32) * percent / 100.0).round() as u32;
     let height = ((image.height() as f32) * percent / 100.0).round() as u32;
-    let resized_image: DynamicImage = ImageRgba8(imageops::thumbnail(image, width, height));
-
-    return resized_image;
+    resize(image, width, height)
 }
 
-fn resize_dimensions(image: &DynamicImage, width: u32, height: u32) -> DynamicImage {
+fn resize_dimensions(image: &DynamicImage, width: u32, height: u32) -> NifResult<DynamicImage> {
     let (width, height) = calc_dimension(&image, width, height);
+    resize(image, width, height)
+}
 
-    let resized_image: DynamicImage = ImageRgba8(imageops::thumbnail(image, width, height));
-    return resized_image;
+// Checked before resizing, so an absurd size is an error instead of a huge allocation
+fn resize(image: &DynamicImage, width: u32, height: u32) -> NifResult<DynamicImage> {
+    check_dimensions(width, height)?;
+    Ok(ImageRgba8(imageops::thumbnail(image, width, height)))
+}
+
+fn check_dimensions(width: u32, height: u32) -> NifResult<()> {
+    if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+        Err(err_str(format!(
+            "Invalid image size {}x{}, WebP supports 1x1 to {}x{}",
+            width, height, MAX_DIMENSION, MAX_DIMENSION
+        )))
+    } else {
+        Ok(())
+    }
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
@@ -104,7 +121,7 @@ fn _decode<'a>(env: Env<'a>, body: Binary<'a>) -> NifResult<Term<'a>> {
     let bytes = body.as_slice();
 
     let features = BitstreamFeatures::new(bytes)
-        .ok_or_else(|| err_str("failed to allocate binary".to_string()))?;
+        .ok_or_else(|| err_str("Invalid WebP data".to_string()))?;
 
     if features.has_animation() {
         return Err(err_str("Animations are not supported".to_string()));
@@ -139,15 +156,8 @@ fn _decode<'a>(env: Env<'a>, body: Binary<'a>) -> NifResult<Term<'a>> {
         return Err(err_str("No image".to_string()));
     }
 
-    let image = if features.has_alpha() {
-        let len = 4 * pixel_count as usize;
-
-        WebPImage::new(WebPMemory(image_ptr, len), PixelLayout::Rgba, width, height)
-    } else {
-        let len = 3 * pixel_count as usize;
-
-        WebPImage::new(WebPMemory(image_ptr, len), PixelLayout::Rgb, width, height)
-    };
+    let channels = if features.has_alpha() { 4 } else { 3 };
+    let image = WebPMemory(image_ptr, channels * pixel_count as usize);
 
     let bytes: &[u8] = image.as_bytes();
 
@@ -255,4 +265,4 @@ pub enum BitstreamFormat {
     Lossless = 2,
 }
 
-rustler::init!("Elixir.ExWebp", [_encode, _decode]);
+rustler::init!("Elixir.ExWebp");

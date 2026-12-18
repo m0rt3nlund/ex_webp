@@ -1,9 +1,12 @@
-[tools]
-erlang = "28"
-elixir = "1.19"
+# The Erlang and Elixir of the apps that use ex_webp, change them together.
 
+[tools]
+elixir = "1.20.5-otp-29"
+erlang = "29"
+
+# Run after the release workflow has published the NIFs of the version in mix.exs: the tag must be
+# on the commit that bumps @version, the workflow names the files after it (not after the tag).
 [tasks.checksum]
-description = "Download precompiled NIFs for all targets and generate the checksum file"
-# Force a local build so the module compiles before the checksum file contains the new version
-env = { EXWEBP_COMPILE = "1" }
+description = "Download the released NIFs and write checksum-Elixir.ExWebp.exs"
+env = { EXWEBP_COMPILE = "1" } # builds locally, the checksums don't exist yet
 run = "mix rustler_precompiled.download ExWebp --all --print --ignore-unavailable"

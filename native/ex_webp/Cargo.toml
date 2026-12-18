@@ -9,20 +9,21 @@ name = "ex_webp"
 path = "src/lib.rs"
 crate-type = ["cdylib"]
 
+# The release workflow builds one NIF per version with `--features nif_version_X_Y`: these must match
+# `nif_versions` in lib/ex_webp.ex. Locally (mix compile) the default one is built.
 [features]
-img = []
+default = ["nif_version_2_15"]
+nif_version_2_15 = ["rustler/nif_version_2_15"]
+nif_version_2_16 = ["rustler/nif_version_2_16"]
 
 [dependencies]
 image = "0.25.6"
 libwebp-sys = "0.9.3"
-rustler = { version = "0.36.2", default-features = false, features = [
-    "derive",
-    "nif_version_2_15",
-] }
+rustler = { version = "0.36.2", default-features = false, features = ["derive"] }
 webp = "0.3"
 
 [profile.release]
 codegen-units = 1
 lto = true
-panic = 'abort'
+# Never `panic = 'abort'`: rustler turns a panic into an Elixir exception, an abort takes the whole VM down.
 strip = "debuginfo"

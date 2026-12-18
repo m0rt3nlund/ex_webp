@@ -33,7 +33,7 @@ defmodule ExWebp.Exif do
     {:image_description, 0x010E, :ascii},
     {:make, 0x010F, :ascii},
     {:model, 0x0110, :ascii},
-    {:orientation, 0x0112, :short},
+    {:orientation, 0x0112, :orientation},
     {:software, 0x0131, :ascii},
     {:date_time, 0x0132, :datetime},
     {:artist, 0x013B, :ascii},
@@ -72,9 +72,18 @@ defmodule ExWebp.Exif do
     end
   end
 
+  def encode(_), do: {:error, "EXIF fields must be a map"}
+
   @doc "Decodes an EXIF binary (TIFF structure) into a map with atom keys."
   @spec decode(binary()) :: {:ok, fields()} | {:error, String.t()}
-  def decode(<<order::binary-2, _::binary>> = tiff) when order in ["II", "MM"] do
+  def decode(tiff) do
+    do_decode(tiff)
+  rescue
+    # The data comes from outside, a malformed file must never crash the caller
+    _ -> {:error, "Invalid EXIF data"}
+  end
+
+  defp do_decode(<<order::binary-2, _::binary>> = tiff) when order in ["II", "MM"] do
     endian = if order == "II", do: :little, else: :big
 
     with {:ok, 42} <- read(tiff, 2, 2, endian),
@@ -93,7 +102,7 @@ defmodule ExWebp.Exif do
     end
   end
 
-  def decode(_), do: {:error, "Invalid EXIF data"}
+  defp do_decode(_), do: {:error, "Invalid EXIF data"}
 
   # --- Encoding ---
 
@@ -103,47 +112,96 @@ defmodule ExWebp.Exif do
   defp check_size(tiff), do: {:ok, tiff}
 
   # The detections go in the UserComment as JSON, next to a comment given as text
-  defp merge_detections(%{detections: detections} = fields) when is_list(detections) do
-    document =
-      %{"v" => 1, "detections" => Enum.map(detections, &json_value/1)}
-      |> then(fn doc ->
-        case Map.fetch(fields, :user_comment) do
-          {:ok, comment} when is_binary(comment) -> Map.put(doc, "comment", comment)
-          _ -> doc
-        end
-      end)
-
-    {:ok, fields |> Map.delete(:detections) |> Map.put(:user_comment, JSON.encode!(document))}
-  rescue
-    _ -> {:error, "Invalid value for EXIF key `detections`"}
+  defp merge_detections(%{detections: detections} = fields) do
+    with {:ok, detections} <- detection_list(detections, 0, []),
+         {:ok, document} <- detections_document(detections, Map.get(fields, :user_comment)),
+         {:ok, json} <- encode_json(document) do
+      {:ok, fields |> Map.delete(:detections) |> Map.put(:user_comment, json)}
+    end
   end
 
-  defp merge_detections(%{detections: _}), do: {:error, "Invalid value for EXIF key `detections`"}
   defp merge_detections(fields), do: {:ok, fields}
 
-  defp json_value(value) when is_float(value), do: Float.round(value, 4)
-  defp json_value(%_{} = struct), do: raise(ArgumentError, "unsupported #{inspect(struct)}")
+  defp detection_list([], _index, acc), do: {:ok, Enum.reverse(acc)}
 
-  defp json_value(map) when is_map(map),
-    do: Map.new(map, fn {key, value} -> {to_string(key), json_value(value)} end)
+  defp detection_list([detection | rest], index, acc)
+       when is_map(detection) and not is_struct(detection) do
+    case json_value(detection) do
+      {:ok, value} -> detection_list(rest, index + 1, [value | acc])
+      :error -> {:error, "Invalid detection at index #{index}, values must be JSON encodable"}
+    end
+  end
 
-  defp json_value(list) when is_list(list), do: Enum.map(list, &json_value/1)
-  defp json_value(value), do: value
+  defp detection_list([_ | _], index, _acc),
+    do: {:error, "Invalid detection at index #{index}, must be a map"}
+
+  defp detection_list(_, _index, _acc),
+    do: {:error, "Invalid value for EXIF key `detections`, must be a list of maps"}
+
+  defp detections_document(detections, nil), do: {:ok, %{"v" => 1, "detections" => detections}}
+
+  defp detections_document(detections, comment) when is_binary(comment),
+    do: {:ok, %{"v" => 1, "detections" => detections, "comment" => comment}}
+
+  defp detections_document(_, _), do: {:error, "Invalid value for EXIF key `user_comment`"}
+
+  defp encode_json(document) do
+    {:ok, JSON.encode!(document)}
+  rescue
+    # Strings that are not valid UTF-8
+    _ -> {:error, "Invalid value for EXIF key `detections`, strings must be valid UTF-8"}
+  end
+
+  # Only what JSON can represent, so the detections read back the same as they were given
+  defp json_value(value) when is_float(value), do: {:ok, Float.round(value, 4)}
+
+  defp json_value(value)
+       when is_binary(value) or is_number(value) or is_boolean(value) or is_nil(value),
+       do: {:ok, value}
+
+  defp json_value(value) when is_atom(value), do: {:ok, Atom.to_string(value)}
+
+  defp json_value(map) when is_map(map) and not is_struct(map) do
+    Enum.reduce_while(map, {:ok, %{}}, fn {key, value}, {:ok, acc} ->
+      with true <- is_atom(key) or is_binary(key),
+           {:ok, value} <- json_value(value) do
+        {:cont, {:ok, Map.put(acc, to_string(key), value)}}
+      else
+        _ -> {:halt, :error}
+      end
+    end)
+  end
+
+  defp json_value(list) when is_list(list), do: json_list(list, [])
+  defp json_value(_), do: :error
+
+  defp json_list([], acc), do: {:ok, Enum.reverse(acc)}
+
+  defp json_list([value | rest], acc) do
+    with {:ok, value} <- json_value(value), do: json_list(rest, [value | acc])
+  end
+
+  # An improper list
+  defp json_list(_, _), do: :error
 
   defp normalize(fields) do
     known = Enum.map(@ifd0 ++ @exif, &elem(&1, 0)) ++ @gps_keys ++ [:detections]
 
-    Enum.reduce_while(fields, {:ok, %{}}, fn {key, value}, {:ok, acc} ->
-      name =
-        key
-        |> to_string()
-        |> Macro.underscore()
-        |> String.replace("-", "_")
+    Enum.reduce_while(fields, {:ok, %{}}, fn
+      {key, _value}, _acc when not is_atom(key) and not is_binary(key) ->
+        {:halt, {:error, "Unknown EXIF key `#{inspect(key)}`"}}
 
-      case Enum.find(known, &(Atom.to_string(&1) == name)) do
-        nil -> {:halt, {:error, "Unknown EXIF key `#{key}`"}}
-        name -> {:cont, {:ok, Map.put(acc, name, value)}}
-      end
+      {key, value}, {:ok, acc} ->
+        name =
+          key
+          |> to_string()
+          |> Macro.underscore()
+          |> String.replace("-", "_")
+
+        case Enum.find(known, &(Atom.to_string(&1) == name)) do
+          nil -> {:halt, {:error, "Unknown EXIF key `#{key}`"}}
+          name -> {:cont, {:ok, Map.put(acc, name, value)}}
+        end
     end)
   end
 
@@ -177,7 +235,7 @@ defmodule ExWebp.Exif do
     {:ok, {tag, 7, byte_size(data), data}}
   end
 
-  defp value_entry(tag, :short, value) when is_integer(value) and value in 0..65_535,
+  defp value_entry(tag, :orientation, value) when is_integer(value) and value in 1..8,
     do: {:ok, {tag, 3, 1, <<value::16-little>>}}
 
   defp value_entry(_, _, _), do: :error
@@ -188,19 +246,19 @@ defmodule ExWebp.Exif do
   end
 
   defp gps_entries(fields) do
-    with {:ok, lat} <- coordinate(fields, :gps_latitude, 0x0001, "N", "S", 0x0002),
-         {:ok, lon} <- coordinate(fields, :gps_longitude, 0x0003, "E", "W", 0x0004),
+    with {:ok, lat} <- coordinate(fields, :gps_latitude, 90, 0x0001, "N", "S", 0x0002),
+         {:ok, lon} <- coordinate(fields, :gps_longitude, 180, 0x0003, "E", "W", 0x0004),
          {:ok, alt} <- altitude(fields) do
       {:ok, lat ++ lon ++ alt}
     end
   end
 
-  defp coordinate(fields, name, ref_tag, positive, negative, tag) do
+  defp coordinate(fields, name, max, ref_tag, positive, negative, tag) do
     case Map.fetch(fields, name) do
       :error ->
         {:ok, []}
 
-      {:ok, value} when is_number(value) ->
+      {:ok, value} when is_number(value) and abs(value) <= max ->
         abs_value = abs(value / 1)
         degrees = trunc(abs_value)
         minutes = trunc((abs_value - degrees) * 60)
@@ -222,7 +280,8 @@ defmodule ExWebp.Exif do
       :error ->
         {:ok, []}
 
-      {:ok, value} when is_number(value) ->
+      # Stored as metres / 1000 in 32 bits
+      {:ok, value} when is_number(value) and abs(value) < 4_294_967 ->
         {:ok,
          [
            {0x0005, 1, 1, <<if(value < 0, do: 1, else: 0)>>},
@@ -299,7 +358,13 @@ defmodule ExWebp.Exif do
     with {:ok, %{"detections" => detections} = document} when is_list(detections) <-
            JSON.decode(comment) do
       fields = Map.delete(fields, :user_comment)
-      fields = if c = document["comment"], do: Map.put(fields, :user_comment, c), else: fields
+
+      fields =
+        case document["comment"] do
+          comment when is_binary(comment) -> Map.put(fields, :user_comment, comment)
+          _ -> fields
+        end
+
       Map.put(fields, :detections, Enum.map(detections, &atomize/1))
     else
       _ -> fields
@@ -321,7 +386,7 @@ defmodule ExWebp.Exif do
 
   defp read(bin, offset, size, endian) do
     case bin do
-      <<_::binary-size(offset), value::binary-size(size), _::binary>> ->
+      <<_::binary-size(^offset), value::binary-size(^size), _::binary>> ->
         {:ok, uint(value, endian)}
 
       _ ->
@@ -365,16 +430,12 @@ defmodule ExWebp.Exif do
   defp raw({_tag, type, count, field}, tiff, endian) do
     size = type_size(type) * count
 
-    offset =
-      if size <= 4 do
-        field
-      else
-        {:ok, offset} = read(tiff, field, 4, endian)
-        offset
-      end
+    offset = if size <= 4, do: {:ok, field}, else: read(tiff, field, 4, endian)
 
-    case tiff do
-      <<_::binary-size(offset), data::binary-size(size), _::binary>> -> data
+    with {:ok, offset} <- offset,
+         <<_::binary-size(^offset), data::binary-size(^size), _::binary>> <- tiff do
+      data
+    else
       _ -> <<>>
     end
   end
@@ -394,7 +455,7 @@ defmodule ExWebp.Exif do
   defp decode_value(:comment, <<_prefix::binary-8, value::binary>>, _),
     do: {:ok, String.trim_trailing(value, <<0>>)}
 
-  defp decode_value(:short, data, endian), do: {:ok, uint(data, endian)}
+  defp decode_value(:orientation, data, endian), do: {:ok, uint(data, endian)}
 
   defp decode_value(_, _, _), do: :error
 

@@ -143,11 +143,29 @@ defmodule ExWebp.ExifTest do
     end
 
     test "invalid and too large", %{lossy: webp} do
-      assert {:error, "Invalid value for EXIF key `detections`"} =
+      assert {:error, "Invalid value for EXIF key `detections`, must be a list of maps"} =
                ExWebp.put_exif(webp, %{detections: :nope})
 
-      assert {:error, "Invalid value for EXIF key `detections`"} =
+      assert {:error, "Invalid detection at index 0, values must be JSON encodable"} =
                ExWebp.put_exif(webp, %{detections: [%{at: self()}]})
+
+      assert {:error, "Invalid detection at index 1, must be a map"} =
+               ExWebp.put_exif(webp, %{detections: [%{class: "cod"}, "cod"]})
+
+      assert {:error, "Invalid detection at index 0, values must be JSON encodable"} =
+               ExWebp.put_exif(webp, %{detections: [%{{:a, 1} => 1}]})
+
+      assert {:error, "Invalid detection at index 0, values must be JSON encodable"} =
+               ExWebp.put_exif(webp, %{detections: [%{at: ~D[2026-01-01]}]})
+
+      assert {:error, "Invalid value for EXIF key `detections`, must be a list of maps"} =
+               ExWebp.put_exif(webp, %{detections: [%{class: "cod"} | :improper]})
+
+      assert {:error, "Invalid value for EXIF key `detections`, strings must be valid UTF-8"} =
+               ExWebp.put_exif(webp, %{detections: [%{class: <<255>>}]})
+
+      assert {:error, "Invalid value for EXIF key `user_comment`"} =
+               ExWebp.put_exif(webp, %{detections: [], user_comment: 123})
 
       assert {:error, "EXIF data is too large" <> _} =
                ExWebp.put_exif(webp, %{detections: detections(2_000)})
@@ -183,8 +201,53 @@ defmodule ExWebp.ExifTest do
 
     test "not a WebP" do
       assert {:error, "Invalid WebP data"} = ExWebp.put_exif("nope", %{make: "x"})
+      assert {:error, "Invalid WebP data"} = ExWebp.put_exif(nil, %{make: "x"})
+      assert {:error, "Invalid WebP data"} = ExWebp.get_exif(nil)
+
+      assert {:error, "Invalid WebP data"} =
+               ExWebp.put_exif("RIFF" <> <<12::32-little>> <> "WEBPVP8X" <> <<0::32>>, %{
+                 make: "x"
+               })
+    end
+
+    test "invalid arguments and values", %{lossy: webp} do
+      assert {:error, "EXIF must be a map of fields or a binary"} = ExWebp.put_exif(webp, 123)
+      assert {:error, "EXIF fields must be a map"} = ExWebp.Exif.encode(make: "x")
+      assert {:error, "Unknown EXIF key `{:a, 1}`"} = ExWebp.Exif.encode(%{{:a, 1} => 1})
+
+      assert {:error, "Invalid value for EXIF key `orientation`"} =
+               ExWebp.Exif.encode(%{orientation: 9})
+
+      assert {:error, "Invalid value for EXIF key `gps_latitude`"} =
+               ExWebp.Exif.encode(%{gps_latitude: 91})
+
+      assert {:error, "Invalid value for EXIF key `gps_longitude`"} =
+               ExWebp.Exif.encode(%{gps_longitude: -181.0})
+
+      assert {:error, "Invalid value for EXIF key `gps_altitude`"} =
+               ExWebp.Exif.encode(%{gps_altitude: 1.0e10})
+    end
+
+    test "corrupt EXIF data never raises" do
+      {:ok, tiff} = ExWebp.Exif.encode(@fields)
+      assert {:error, "Invalid EXIF data"} = ExWebp.Exif.decode(nil)
+      assert {:error, "Invalid EXIF data"} = ExWebp.Exif.decode("II")
+
+      # Truncated and with random bytes overwritten
+      for size <- 0..byte_size(tiff), do: assert(decoded?(binary_part(tiff, 0, size)))
+
+      for _ <- 1..500 do
+        pos = :rand.uniform(byte_size(tiff)) - 1
+        <<head::binary-size(^pos), _, tail::binary>> = tiff
+        assert decoded?(head <> <<:rand.uniform(256) - 1>> <> tail)
+      end
     end
   end
+
+  defp decoded?(tiff),
+    do:
+      match?({:ok, %{}}, ExWebp.Exif.decode(tiff)) or
+        ExWebp.Exif.decode(tiff) == {:error, "Invalid EXIF data"}
 
   describe "timing" do
     test "adding exif is fast", %{lossy: lossy, lossless: lossless, bmp: bmp} do

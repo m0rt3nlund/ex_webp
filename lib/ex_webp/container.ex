@@ -26,9 +26,13 @@ defmodule ExWebp.Container do
   @spec put_exif(binary(), binary()) :: {:ok, binary()} | {:error, String.t()}
   def put_exif(webp, exif) do
     with {:ok, chunks} <- chunks(webp),
-         {:ok, chunks} <- ensure_vp8x(Enum.reject(chunks, &match?({"EXIF", _}, &1))) do
-      [{"VP8X", <<flags, rest::binary>>} | tail] = chunks
+         {:ok, [{"VP8X", <<flags, rest::binary>>} | tail]} <-
+           ensure_vp8x(Enum.reject(chunks, &match?({"EXIF", _}, &1))) do
       {:ok, build([{"VP8X", <<flags ||| @exif_flag, rest::binary>>} | tail] ++ [{"EXIF", exif}])}
+    else
+      {:error, _} = error -> error
+      # A VP8X chunk without content
+      {:ok, _} -> {:error, "Invalid WebP data"}
     end
   end
 
@@ -49,11 +53,11 @@ defmodule ExWebp.Container do
     padded = size + rem(size, 2)
 
     case rest do
-      <<payload::binary-size(size), _pad::binary-size(padded - size), rest::binary>> ->
+      <<payload::binary-size(^size), _pad::binary-size(^padded - ^size), rest::binary>> ->
         parse(rest, [{cc, payload} | acc])
 
       # A missing pad byte on the last chunk is tolerated
-      <<payload::binary-size(size)>> ->
+      <<payload::binary-size(^size)>> ->
         parse(<<>>, [{cc, payload} | acc])
 
       _ ->
